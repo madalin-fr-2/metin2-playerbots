@@ -38,37 +38,53 @@ If the public address is behind CGNAT, direct port forwarding cannot work.
 Join the same VPN as your friends, then start with
 `./launcher.sh coop host vpn --address IP_VPN`.
 
-## Self-hosted WireGuard for up to 10 friends
+## Hosting through ZeroTier behind CGNAT
 
-This package includes a one-time Fedora setup script. It installs WireGuard,
-creates a server interface at `10.77.0.1`, enables it at boot, allows UDP
-51820 on the Fedora firewall, trusts only the WireGuard peer subnet, and
-creates ten private peer profiles under
-`~/.config/metin2-wireguard/peers/`:
+When the ISP places the router behind CGNAT, ordinary port forwarding and a
+WireGuard server hosted at home cannot accept incoming connections. ZeroTier
+gives the host and friends a shared private network, so no public IP or router
+port forwarding is needed. The free Personal plan currently allows ten devices
+on one network; count the host as one device.
 
-```sh
-sudo ./Serwer/linux-port/tools/setup-wireguard.sh PUBLIC_IP
-```
+1. Create a network in ZeroTier Central and install ZeroTier on Fedora:
 
-Use the public IP shown by `./launcher.sh coop check`; replace it if it changes.
-Reserve Fedora's LAN address, then forward **UDP 51820 only** through every
-router between the internet and Fedora. In the current nested-router setup,
-the ZTE F618 forwards UDP 51820 to the OpenWrt router's WAN address, and
-OpenWrt forwards UDP 51820 to Fedora. Do not forward the Metin2 TCP ports.
-Friends install the official WireGuard app and import one
-`friend-NN.conf` each. Keep those files private; each one contains that peer's
-private key. The WireGuard server and firewall configuration start
-automatically after Fedora reboots.
+   ```sh
+   sudo dnf install -y zerotier-one
+   sudo systemctl enable --now zerotier-one
+   sudo zerotier-cli join NETWORK_ID
+   sudo zerotier-cli listnetworks
+   ```
 
-When friends are connected to WireGuard, host the game with:
+2. In ZeroTier Central, authorize the Fedora device. Note its assigned ZeroTier
+   IPv4 address and interface name (`zt…`) from `listnetworks`.
+3. Allow only the authorized ZeroTier network to reach the game ports by
+   assigning its interface to Fedora's trusted firewall zone:
 
-```sh
-./launcher.sh coop host vpn --address 10.77.0.1
-```
+   ```sh
+   sudo firewall-cmd --permanent --zone=trusted --add-interface=ZT_INTERFACE
+   sudo firewall-cmd --reload
+   ```
 
-Then create their Metin2 accounts and private game invites as described above.
-The COOP host binds game ports only to the WireGuard address. If the public IP
-changes, update each peer profile's `Endpoint` value to the new address.
+4. Host the game on the assigned IPv4 address:
+
+   ```sh
+   ./launcher.sh coop host vpn --address ZERO_TIER_IP
+   ./launcher.sh coop world-code
+   ```
+
+   The game ports and self-registration page bind only to that VPN address.
+   Give friends the network ID and the generated `M2COOP1:` code privately.
+5. Each friend installs ZeroTier, joins the network ID, and waits for the host
+   to authorize their device. They can then register at
+   `http://ZERO_TIER_IP:7788/register`, choose their own game credentials, and
+   paste the join code into the supplied Windows client's **Join a friend**
+   window. In the game they choose the `Online: …` server and use those
+   credentials.
+
+The join code contains the host VPN address but no account credentials. Do not
+publish a real join code or the private `.m2coop.json` state file. Removing a
+friend's device from the network revokes their VPN access. Keep database port
+3306 and web-panel ports private.
 
 The helper only removes UPnP forwards it created itself. Remove manual router
 forwards yourself after hosting. Never forward port 3306 or the web-panel ports.
@@ -80,6 +96,7 @@ forwards yourself after hosting. Never forward port 3306 or the web-panel ports.
 ./launcher.sh coop host lan|internet
 ./launcher.sh coop add NAME
 ./launcher.sh coop invite LOGIN
+./launcher.sh coop world-code
 ./launcher.sh coop block LOGIN
 ./launcher.sh coop unblock LOGIN
 ./launcher.sh coop friends

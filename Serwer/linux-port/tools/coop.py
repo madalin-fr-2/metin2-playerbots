@@ -260,6 +260,64 @@ def game_ports(env: dict[str, str]) -> list[int]:
     return ports
 
 
+def vpn_kind_for_address(address: str) -> str:
+    """Identify the VPN that owns an address before using legacy range hints."""
+    target = ipaddress.ip_address(address)
+    # Interface names are available to the unprivileged launcher even when
+    # ZeroTier's control socket is root-only.
+    try:
+        result = subprocess.run(["ip", "-o", "-4", "addr", "show"], text=True,
+                                capture_output=True, check=True, timeout=3)
+        for line in result.stdout.splitlines():
+            match = re.search(r"^\d+:\s+(\S+).*\binet\s+(\d+\.\d+\.\d+\.\d+)/\d+", line)
+            if not match or ipaddress.ip_address(match.group(2)) != target:
+                continue
+            interface = match.group(1).split("@", 1)[0]
+            if interface.startswith("zt"):
+                return "zerotier"
+            if interface == "tailscale0":
+                return "tailscale"
+            if interface.startswith("wg"):
+                return "wireguard"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    try:
+        result = subprocess.run(["zerotier-cli", "-j", "listnetworks"], text=True,
+                                capture_output=True, check=True, timeout=3)
+        for network in json.loads(result.stdout):
+            for assigned in network.get("assignedAddresses", []):
+                try:
+                    if ipaddress.ip_interface(assigned).ip == target:
+                        return "zerotier"
+                except ValueError:
+                    continue
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        pass
+    try:
+        result = subprocess.run(["tailscale", "ip", "-4"], text=True,
+                                capture_output=True, check=True, timeout=3)
+        if target in {ipaddress.ip_address(line.strip()) for line in result.stdout.splitlines()}:
+            return "tailscale"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    try:
+        result = subprocess.run(["wg", "show", "interfaces"], text=True,
+                                capture_output=True, check=True, timeout=3)
+        for interface in result.stdout.split():
+            addresses = subprocess.run(["ip", "-o", "-4", "addr", "show", "dev", interface],
+                                       text=True, capture_output=True, check=True, timeout=3)
+            if any(ipaddress.ip_interface(match.group(1)).ip == target
+                   for match in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+/\d+)", addresses.stdout)):
+                return "wireguard"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    if address.startswith("26."):
+        return "radmin"
+    if address.startswith("25."):
+        return "hamachi"
+    return "vpn"
+
+
 def sql(query: str) -> list[str]:
     env = load_env()
     prefix = env.get("M2_CONTAINER_PREFIX") or env.get("M2_COMPOSE_PROJECT_NAME") or "metin2"
@@ -429,6 +487,25 @@ def check_network() -> tuple[str, str]:
     return lan, public
 
 
+def world_invite() -> str:
+    info = state()
+    hosting = info.get("hosting") or {}
+    if not hosting.get("active") or hosting.get("mode") != "vpn":
+        fail("Pornește mai întâi `coop host vpn --address 10.77.0.1`.")
+    ports = hosting.get("ports") or game_ports(load_env())
+    payload = {
+        "v": 1,
+        "name": info.get("worldName") or "Metin2 SinglePlayer",
+        "host": hosting.get("friendAddress") or "10.77.0.1",
+        "auth": int(ports[0]),
+        "channel": int(ports[1] if len(ports) > 1 else 13000),
+        "channels": max(1, (len(ports) - 1 + 2) // 3),
+        "vpn": hosting.get("vpn") or "wireguard",
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
 def host(mode: str, requested_address: str = "") -> None:
     lan, public = check_network()
     if not lan:
@@ -455,15 +532,12 @@ def host(mode: str, requested_address: str = "") -> None:
     if previous_hosting.get("active"):
         close_owned_mappings(previous_hosting)
     mapped: list[int] = []
-    vpn_kind = ""
-    if mode == "vpn":
-        # A self-hosted WireGuard interface normally uses a private address.
-        # Bind published game ports to that interface only, not every NIC.
-        vpn_kind = "wireguard" if address.startswith(("10.", "172.", "192.168.")) else (
-            "tailscale" if address.startswith("100.64.") else "radmin" if address.startswith("26.")
-            else "hamachi" if address.startswith("25.") else "zerotier")
+    # Bind published game ports to the VPN interface only, not every NIC.
+    vpn_kind = vpn_kind_for_address(address) if mode == "vpn" else ""
     bind_address = address if mode == "vpn" else "0.0.0.0"
-    set_env({"M2_HOST_BIND_ADDRESS": bind_address, "M2_PUBLIC_ADDRESS": address})
+    registration_bind = address if mode == "vpn" else "127.0.0.1"
+    set_env({"M2_HOST_BIND_ADDRESS": bind_address, "M2_PUBLIC_ADDRESS": address,
+             "M2_REGISTRATION_BIND_ADDRESS": registration_bind})
     # WireGuard setup places wg0 in firewalld's trusted zone; opening these
     # game ports globally would needlessly expose them on the public NIC.
     firewall_added = [] if mode == "vpn" else allow_firewall(ports)
@@ -482,7 +556,12 @@ def host(mode: str, requested_address: str = "") -> None:
         else:
             print("Nu am găsit un router UPnP. Va trebui să redirecționezi manual porturile.")
     print("Pornesc serverul cu adresa anunțată " + address)
-    run_compose("up", "-d", "mariadb", "game")
+    services = ["mariadb", "game"]
+    if mode == "vpn":
+        services.append("registration")
+    elif previous_hosting.get("active") and previous_hosting.get("mode") == "vpn":
+        run_compose("stop", "registration")
+    run_compose("up", "-d", *services)
     info = state()
     info["hosting"] = {"active": True, "mode": mode, "lanAddress": lan,
                        "friendAddress": address, "ports": ports,
@@ -515,6 +594,7 @@ def main() -> None:
     p.add_argument("login")
     sub.add_parser("friends", help="listează conturile de prieteni")
     sub.add_parser("passwords", help="arată parolele locale salvate de COOP")
+    sub.add_parser("world-code", help="generează un cod de conectare fără date de cont")
     sub.add_parser("stop", help="oprește găzduirea externă și revine la localhost")
     p = sub.add_parser("join", help="scrie coop.cfg pentru un cod de invitație")
     p.add_argument("code")
@@ -529,6 +609,7 @@ def main() -> None:
         print("7) Show an invite code")
         print("8) Show saved passwords")
         print("9) Stop hosting")
+        print("10) Show a server join code")
         print("q) Back")
         choice = input("> ").strip().lower()
         actions = {"1": ["check"], "2": ["host", "lan"], "3": ["host", "internet"],
@@ -541,6 +622,8 @@ def main() -> None:
             args = parser.parse_args(["add", input("Friend's name: ").strip()])
         elif choice == "7":
             args = parser.parse_args(["invite", input("Friend's login: ").strip()])
+        elif choice == "10":
+            args = parser.parse_args(["world-code"])
         elif choice in ("q", ""):
             return
         else:
@@ -579,6 +662,9 @@ def main() -> None:
             fail("Pornește hostarea cu `host lan` sau `host internet` mai întâi.")
         print("Codul conține parola contului. Trimite-l doar privat:")
         print(build_invite(friend, address, lan, hosting.get("vpn", "")))
+    elif args.command == "world-code":
+        print("Cod de conectare fără nume de cont sau parolă:")
+        print(world_invite())
     elif args.command in ("block", "unblock"):
         status = "BLOCK" if args.command == "block" else "OK"
         if not re.fullmatch(r"[A-Za-z0-9]{2,16}", args.login):
@@ -607,7 +693,10 @@ def main() -> None:
         current = info.get("hosting") or {}
         close_owned_mappings(current)
         close_firewall_rules([int(port) for port in current.get("firewallAdded", [])])
-        set_env({"M2_HOST_BIND_ADDRESS": "127.0.0.1", "M2_PUBLIC_ADDRESS": "127.0.0.1"})
+        set_env({"M2_HOST_BIND_ADDRESS": "127.0.0.1", "M2_PUBLIC_ADDRESS": "127.0.0.1",
+                 "M2_REGISTRATION_BIND_ADDRESS": "127.0.0.1"})
+        if current.get("active") and current.get("mode") == "vpn":
+            run_compose("stop", "registration")
         if current.get("active"):
             run_compose("up", "-d", "mariadb", "game")
         info = state()

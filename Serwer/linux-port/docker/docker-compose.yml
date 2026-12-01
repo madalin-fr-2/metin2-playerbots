@@ -749,6 +749,30 @@ services:
   # cache volume, so changing the address afterwards rewrites one file inside an
   # existing zip and copies it across -- seconds, and nothing is downloaded.
   # ---------------------------------------------------------------------------
+  registration:
+    # Self-service account creation. Bind this listener to loopback by default;
+    # COOP switches it to the selected VPN address only while VPN hosting runs.
+    image: localhost/metin2/seban-panel:latest
+    pull_policy: never
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-registration"
+    restart: unless-stopped
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    command: ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "registration:app"]
+    environment:
+      M2_DB_HOST: mariadb
+      M2_DB_PORT: "3306"
+      M2_DB_USER: "${M2_DB_USER:-metin2}"
+      M2_DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+      M2_REGISTRATION_SECRET: "${M2_REGISTRATION_SECRET:-}"
+      TZ: "${M2_TZ:-UTC}"
+    ports:
+      - "${M2_REGISTRATION_BIND_ADDRESS:-127.0.0.1}:${M2_REGISTRATION_PORT:-7788}:8000/tcp"
+    volumes:
+      - ./registration.py:/app/registration.py:ro,z
+    networks: [backend]
+
   seban-panel:
     build:
       context: ./seban-panel

@@ -68,14 +68,14 @@ case "${1:-play}" in
         ;;
     *)
         echo "Usage: ./launcher.sh [menu|play|update [check|run]|coop [command]|join <invite-code>|stop-local]"
-        echo "  coop check | host lan|internet|vpn --address IP | add NAME | invite LOGIN | friends | passwords | stop"
+        echo "  coop check | host lan|internet|vpn --address IP | add NAME | invite LOGIN | world-code | friends | passwords | stop"
         exit 2
         ;;
 esac
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "Usage: ./launcher.sh [menu|play|update [check|run]|coop [command]|join <invite-code>|stop-local]"
-    echo "COOP: ./launcher.sh coop check | host lan|internet|vpn --address IP | add NAME | invite LOGIN | stop"
+    echo "COOP: ./launcher.sh coop check | host lan|internet|vpn --address IP | add NAME | invite LOGIN | world-code | stop"
     exit 0
 fi
 
