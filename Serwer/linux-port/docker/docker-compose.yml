@@ -1,0 +1,946 @@
+# Rendered by linux-port-mt2009/port/composify.py from docker-compose.yml for
+# the deployed tree, where this directory is linux-port/docker and the shared
+# contexts sit beside it. DO NOT EDIT; edit docker-compose.yml and re-run.
+# =============================================================================
+#  Metin2 mt2009 (martysama0134 r41023) -- the server stack.
+#
+#      docker compose up -d
+#
+#  The same shape as linux-port/docker/docker-compose.yml: MariaDB, and every
+#  game core in one supervised container. Same ports, same volume names, same
+#  environment variables, so a .env written for the r40250 stack drives this
+#  one unchanged. The panels, the ItemShop and the playerbot seed join as the
+#  migration reaches them.
+# =============================================================================
+
+name: "${M2_COMPOSE_PROJECT_NAME:-metin2}"
+
+services:
+
+  mariadb:
+    # 11.8 and not 10.11: the package's dumps were made by 11.8 and three of
+    # their tables use utf8mb3_uca1400_ai_ci, a collation older servers refuse.
+    image: docker.io/library/mariadb:11.8
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-db"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    # InnoDB's buffer pool is sized by the memory this container sees, an
+    # eighth of it from 256 MB to 2 GB in steps of 128 MB, or by
+    # M2_DB_INNODB_POOL_MB when the operator names one. MariaDB's own 128 MB
+    # held a fraction of a grown world's game tables, so a VPS of 16 GB read
+    # 38 GB and wrote 179 GB a day and stalled its cores (report 5acdc810,
+    # issue #130). A fixed number cannot serve both a laptop whose Docker VM
+    # has 4 GB and that VPS, and only the container sees the memory it gets:
+    # Docker Desktop's VM, a VPS's host, or a cgroup limit, whichever is less.
+    # Anything it cannot read starts the server as before.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        pool="$${M2_DB_INNODB_POOL_MB:-0}"
+        case "$$pool" in ''|*[!0-9]*) pool=0 ;; esac
+        if [ "$$pool" -eq 0 ]; then
+          mem=0
+          while read -r key value unit; do
+            [ "$$key" = "MemTotal:" ] && mem=$$((value / 1024))
+          done < /proc/meminfo
+          limit=$$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+          case "$$limit" in ''|max|*[!0-9]*) ;; *) [ $$((limit / 1048576)) -lt "$$mem" ] && mem=$$((limit / 1048576)) ;; esac
+          pool=$$((mem / 8 / 128 * 128))
+          [ "$$pool" -lt 256 ] && pool=256
+          [ "$$pool" -gt 2048 ] && pool=2048
+        fi
+        echo "m2: innodb_buffer_pool_size=$${pool}M"
+        exec docker-entrypoint.sh mariadbd --innodb-buffer-pool-size="$${pool}M"
+    # What the container prints, kept to four files of 50 MB: Docker keeps it
+    # all by default, and a crashed table's error on every statement, which
+    # the game's syserr follows into this log too, filled a VPS's
+    # /var/lib/docker with it (ziolek, 15 October).
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "4"
+
+    environment:
+      MARIADB_ROOT_PASSWORD: "${M2_DB_ROOT_PASSWORD:?set M2_DB_ROOT_PASSWORD in .env}"
+      M2_DB_USER: "${M2_DB_USER:-metin2}"
+      M2_DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+      M2_KEEP_DEMO_ACCOUNTS: "${M2_KEEP_DEMO_ACCOUNTS:-1}"
+      TZ: "${M2_TZ:-UTC}"
+      # 0 or unset: an eighth of the container's memory (see the entrypoint).
+      M2_DB_INNODB_POOL_MB: "${M2_DB_INNODB_POOL_MB:-0}"
+
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./mariadb/conf.d:/etc/mysql/conf.d:ro,z
+      - ./mariadb/initdb.d:/docker-entrypoint-initdb.d:ro,z
+      # initdb runs gm_characters.sql from here, the same file apply.sh
+      # runs on every start; one copy, two readers.
+      - ./mariadb/playerbot:/opt/playerbot:ro,z
+
+    ports:
+      - "127.0.0.1:${M2_DB_PUBLISH_PORT:-3306}:3306"
+    expose:
+      - "3306"
+
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+
+    networks: [backend]
+
+  # ---------------------------------------------------------------------------
+  # One-shot, additive Playerbot seed (rendered for this schema by
+  # port/seedify.py; the migrator by port/migratorify.py). Runs on every start,
+  # never rewrites an existing bot's progress.
+  # ---------------------------------------------------------------------------
+  playerbot-migrate:
+    image: docker.io/library/mariadb:11.8
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-playerbot-migrate"
+    restart: "no"
+
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+    environment:
+      M2_DB_HOST: mariadb
+      M2_DB_PORT: "3306"
+      M2_DB_USER: "${M2_DB_USER:-metin2}"
+      M2_DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+      M2_DB_ROOT_PASSWORD: "${M2_DB_ROOT_PASSWORD:-}"
+      # log.log's history in days (0 keeps all) and the database disk a
+      # crashed log table's repair must leave free (apply.sh, ziolek 16 October).
+      M2_DB_LOG_KEEP_DAYS: "${M2_DB_LOG_KEEP_DAYS:-30}"
+      # log.item_meta_log's in days (0 keeps all; db-write-1023, R2).
+      M2_DB_ITEM_META_KEEP_DAYS: "${M2_DB_ITEM_META_KEEP_DAYS:-7}"
+      M2_DB_REPAIR_RESERVE_MB: "${M2_DB_REPAIR_RESERVE_MB:-1024}"
+      PLAYERBOT_SEED_STRICT: "${PLAYERBOT_SEED_STRICT:-0}"
+      PLAYERBOT_EXPECT_MIN_EXISTING_BOTS: "${PLAYERBOT_EXPECT_MIN_EXISTING_BOTS:-0}"
+      M2_PLAYERBOT_KINGDOMS: "${M2_PLAYERBOT_KINGDOMS:-1}"
+      # The fresh cohort of game channels 3 and 4: the seed creates its
+      # identities while they are on - this, or the web panel's wish in the
+      # spool when that is newer than the moment below (as the game decides).
+      M2_PLAYERBOT_FRESH_CHANNELS: "${M2_PLAYERBOT_FRESH_CHANNELS:-0}"
+      M2_PLAYERBOT_CH2_SET_AT: "${M2_PLAYERBOT_CH2_SET_AT:-0}"
+      M2_ONLY_CH1: "${M2_ONLY_CH1:-0}"
+      # How many identities the seed creates (sosen94, 3 November): what the
+      # world's bot count, the late joiners, the medal droppers and the fresh
+      # cohort ask for, split as the cores split them, with a spare
+      # (M2_PLAYERBOT_SEED_SPARE_PCT percent, ten at least), and a few free
+      # companion identities of each kingdom and race
+      # (M2_PLAYERBOT_SIDEKICK_POOL_FREE). M2_PLAYERBOT_SEED_ALL=1 creates the
+      # whole registry as before. Nothing an earlier start made is taken away.
+      PLAYERBOT_AUTOSPAWN_COUNT: "${PLAYERBOT_AUTOSPAWN_COUNT:-350}"
+      PLAYERBOT_AUTOSPAWN_PER_KINGDOM: "${PLAYERBOT_AUTOSPAWN_PER_KINGDOM:-0}"
+      PLAYERBOT_AUTOSPAWN_SHINSOO: "${PLAYERBOT_AUTOSPAWN_SHINSOO:-0}"
+      PLAYERBOT_AUTOSPAWN_CHUNJO: "${PLAYERBOT_AUTOSPAWN_CHUNJO:-0}"
+      PLAYERBOT_AUTOSPAWN_JINNO: "${PLAYERBOT_AUTOSPAWN_JINNO:-0}"
+      PLAYERBOT_LATE_JOINERS: "${PLAYERBOT_LATE_JOINERS:-0}"
+      PLAYERBOT_MEDAL_DROPPERS: "${PLAYERBOT_MEDAL_DROPPERS:-0}"
+      M2_PLAYERBOT_CH2: "${M2_PLAYERBOT_CH2:-0}"
+      PLAYERBOT_CH2_SHARE: "${PLAYERBOT_CH2_SHARE:-40}"
+      PLAYERBOT_FRESH_COUNT: "${PLAYERBOT_FRESH_COUNT:-200}"
+      M2_PLAYERBOT_SEED_ALL: "${M2_PLAYERBOT_SEED_ALL:-0}"
+      M2_PLAYERBOT_SEED_SPARE_PCT: "${M2_PLAYERBOT_SEED_SPARE_PCT:-10}"
+      M2_PLAYERBOT_SIDEKICK_POOL_FREE: "${M2_PLAYERBOT_SIDEKICK_POOL_FREE:-5}"
+      M2_PLAYERBOT_HUMAN_NAMES: "${M2_PLAYERBOT_HUMAN_NAMES:-1}"
+      # The language whose nickname pool a NEW world deals (pl, tr, ...; the
+      # launcher writes its game language here). A world keeps the one it was
+      # made with (common.playerbot_name_world).
+      M2_PLAYERBOT_NAME_LANGUAGE: "${M2_PLAYERBOT_NAME_LANGUAGE:-}"
+      # 1 on a public server: the nicknames of real people (supporters,
+      # Discord members) are retired from the pool and a bot wearing one takes
+      # another. 0, single player: they are dealt as a thank-you.
+      M2_PLAYERBOT_RETIRE_PEOPLE_NAMES: "${M2_PLAYERBOT_RETIRE_PEOPLE_NAMES:-0}"
+      # The world's difficulty: apply.sh turns it into the event flags the
+      # Biologist and the stable keeper read (quest/m2_difficulty.lua).
+      M2_DIFFICULTY: "${M2_DIFFICULTY:-easy}"
+      M2_BIOLOGIST_WAIT_HOURS: "${M2_BIOLOGIST_WAIT_HOURS:-0}"
+      M2_HORSE_WAIT_HOURS: "${M2_HORSE_WAIT_HOURS:-0}"
+      # The waits between two skill books, players' and bots' (custom only;
+      # the presets carry their own).
+      M2_BOOK_WAIT_HOURS: "${M2_BOOK_WAIT_HOURS:-0}"
+      M2_BOT_BOOK_WAIT_HOURS: "${M2_BOT_BOOK_WAIT_HOURS:-0}"
+      # The item exchange's chances for a custom difficulty (percent, 0 = the
+      # package's 100/100/55; the presets carry their own).
+      M2_EXCHANGE_DUST_CHANCE: "${M2_EXCHANGE_DUST_CHANCE:-0}"
+      M2_EXCHANGE_PARCHMENT_CHANCE: "${M2_EXCHANGE_PARCHMENT_CHANCE:-0}"
+      M2_EXCHANGE_MATERIAL_CHANCE: "${M2_EXCHANGE_MATERIAL_CHANCE:-0}"
+      # The rates a fresh world starts on, as event flags written before
+      # the cores come up (apply.sh). A world that has been set from the
+      # panel keeps what the panel said; these reach only a world whose
+      # flags do not exist yet.
+      M2_RATE_EXP: "${M2_RATE_EXP:-100}"
+      M2_RATE_DROP: "${M2_RATE_DROP:-100}"
+      M2_RATE_YANG: "${M2_RATE_YANG:-100}"
+      M2_PLAYERBOT_START_HELD: "${M2_PLAYERBOT_START_HELD:-0}"
+      # A new world's game masters (Patch 19, point 11): every character of
+      # these logins is IMPLEMENTOR once common.gmlist is reset for it.
+      M2_GM_ACCOUNTS: "${M2_GM_ACCOUNTS:-admin}"
+      # Whether the world gives the apprentice chest, to a player's new
+      # character and to the bots alike (the launcher's difficulty window and
+      # new-world dialog; the migrator writes the flag the quest, the seed and
+      # the cores read). M2_PLAYERBOT_DISABLE_STUDENT_CHEST=1 is Seban's own
+      # integration's name for off, and is read as that.
+      M2_STARTER_CHEST: "${M2_STARTER_CHEST:-1}"
+      # The first apprentice chest's two Thief's Gloves - the ItemShop's
+      # VIP week and the used glove of seven days of play (710016) - on unless
+      # 0 (the launcher's difficulty window; the migrator writes
+      # m2_starter_glove_off when .env changed since the last start).
+      M2_STARTER_GLOVE: "${M2_STARTER_GLOVE:-1}"
+      # The starter kit of a new character and of the bots the seed makes:
+      # default, medium (+5 weapon and armour) or easy (+9 set) - the
+      # launcher's new-world window; the migrator writes m2_starter_kit.
+      M2_STARTER_KIT: "${M2_STARTER_KIT:-default}"
+      # The horse quests skipped: a player's new character starts with the
+      # Armed Horse (level 11) and its book - the launcher's new-world
+      # window; the migrator writes m2_skip_horse_quests.
+      M2_SKIP_HORSE_QUESTS: "${M2_SKIP_HORSE_QUESTS:-0}"
+      # The stable keeper's quick medal (Soulless_47's request, Tieru, 19
+      # November): 1 = a Horse Medal advances a horse of levels 1-9 at once,
+      # no training ride, at most once in M2_HORSE_MEDAL_QUICK_HOURS (0-48,
+      # 0 = no wait) per character; off by default (the launcher's difficulty
+      # window; the migrator writes m2_horse_medal_quick and its hours when
+      # .env changed since the last start).
+      M2_HORSE_MEDAL_QUICK: "${M2_HORSE_MEDAL_QUICK:-0}"
+      M2_HORSE_MEDAL_QUICK_HOURS: "${M2_HORSE_MEDAL_QUICK_HOURS:-4}"
+      M2_PLAYERBOT_DISABLE_STUDENT_CHEST: "${M2_PLAYERBOT_DISABLE_STUDENT_CHEST:-0}"
+      # Whether the world is played with Auto Lowy and with the companion
+      # (the launcher's difficulty window; the migrator writes the flags).
+      M2_AUTOHUNT: "${M2_AUTOHUNT:-1}"
+      M2_SIDEKICK: "${M2_SIDEKICK:-1}"
+      # "Graj Towarzyszem": the owner plays his own companion (on unless 0;
+      # the migrator writes m2_sidekick_play_off when it changed).
+      M2_SIDEKICK_PLAY: "${M2_SIDEKICK_PLAY:-1}"
+      # The companion's conveniences (on unless 0; the migrator writes
+      # m2_sidekick_<name>_off when .env changed since the last start).
+      M2_SIDEKICK_OFFLINE: "${M2_SIDEKICK_OFFLINE:-1}"
+      M2_SIDEKICK_GATHER: "${M2_SIDEKICK_GATHER:-1}"
+      M2_SIDEKICK_TRADE: "${M2_SIDEKICK_TRADE:-1}"
+      M2_SIDEKICK_CRAFT: "${M2_SIDEKICK_CRAFT:-1}"
+      # Auto Lowy only with the ItemShop's ticket (1) or for everybody (0).
+      M2_AUTOHUNT_ITEM: "${M2_AUTOHUNT_ITEM:-0}"
+      # Auto Lowy's fishing mode (on unless 0; the migrator writes
+      # m2_autofishing_off when .env changed since the last start).
+      M2_AUTOHUNT_FISHING: "${M2_AUTOHUNT_FISHING:-1}"
+      # The Dom Towarowy at the miscellaneous merchant in M1 (the launcher's
+      # difficulty window; the migrator writes m2_flea_market_off).
+      M2_FLEA_MARKET: "${M2_FLEA_MARKET:-1}"
+      # The Dragon Stone Alchemy at the Alchemist (the launcher's difficulty
+      # window; the migrator writes m2_dragon_soul_off, and ds_drop where the
+      # world has none).
+      M2_DRAGON_SOUL: "${M2_DRAGON_SOUL:-1}"
+      M2_UNIQUE70_BONUS: "${M2_UNIQUE70_BONUS:-1}"
+      # A person's yang into the purse (1) or on the ground as in the original
+      # game (0); a bot's and a companion's always go to the purse (the
+      # launcher's difficulty window; the migrator writes m2_yang_ground).
+      M2_YANG_TO_PURSE: "${M2_YANG_TO_PURSE:-1}"
+      # The monsters that shoot and cast strike from their range as in the
+      # game (0) or run up and strike up close (1), three switches - the
+      # archers, the casters and the bosses of either (the launcher's
+      # difficulty window; the migrator writes m2_ranged_mobs_close,
+      # m2_casters_close and m2_ranged_bosses_close).
+      M2_RANGED_MOBS_CLOSE: "${M2_RANGED_MOBS_CLOSE:-0}"
+      M2_CASTERS_CLOSE: "${M2_CASTERS_CLOSE:-0}"
+      M2_RANGED_BOSSES_CLOSE: "${M2_RANGED_BOSSES_CLOSE:-0}"
+      # A normal skill from seventeen: the official rule, a roll at every
+      # point to twenty (0), or 2.2.14's stop at seventeen (1) - the
+      # launcher's difficulty window; the migrator writes m2_skill_stuck_17.
+      M2_SKILL_STUCK_17: "${M2_SKILL_STUCK_17:-0}"
+      # Beran-Setaou for players: open (1, the default) or closed (0); bots
+      # and companions never enter it (the launcher's difficulty window; the
+      # migrator writes m2_beran_enabled).
+      M2_BERAN: "${M2_BERAN:-1}"
+      # A person's offline shop: the standard one page (0) or two pages as a
+      # bot's (1) - the launcher's difficulty window; the migrator writes
+      # m2_person_shop_pages, read when a person opens a shop.
+      M2_PERSON_SHOP_PAGES: "${M2_PERSON_SHOP_PAGES:-0}"
+      # The health of monsters, bosses and Metin stones: default (100%), easy
+      # (80%) or a percent 10-300 (the launcher's difficulty window; the
+      # migrator writes m2_mob_hp).
+      M2_MONSTER_HP: "${M2_MONSTER_HP:-default}"
+      # The chance of bonus lines on a dropped weapon or piece of armour, a
+      # percent of the game's own 10-1000 (the launcher's difficulty window;
+      # the migrator writes m2_drop_bonus_pct).
+      M2_DROP_BONUS_PCT: "${M2_DROP_BONUS_PCT:-100}"
+      # The floor under the drop's level penalty: 60 by default (Tieru,
+      # 17 November), 0 the game's own penalty, a percent to 100, no
+      # penalty at all (the launcher's difficulty
+      # window; the migrator writes m2_drop_level_floor_pct).
+      M2_DROP_LEVEL_FLOOR_PCT: "${M2_DROP_LEVEL_FLOOR_PCT:-60}"
+      # How fast the players' characters move, a percent of the game's own
+      # 50-200, bots and companions never (the launcher's difficulty window;
+      # the migrator writes m2_move_speed_pct).
+      M2_MOVE_SPEED_PCT: "${M2_MOVE_SPEED_PCT:-100}"
+      # The world settings of the difficulty window (1 October): the Cor
+      # Draconis a day at the Alchemist (1-100, the migrator writes
+      # m2_ds_eyes_per_day), the extra drops of the Metin stones and bosses
+      # (percents, m2_extra_ds_drop and m2_extra_coupon_drop), the
+      # miscellaneous merchant's casual lines (world.shop_item) and the
+      # ItemShop's prices in percent (common.itemshop_items).
+      M2_DS_EYES_PER_DAY: "${M2_DS_EYES_PER_DAY:-10}"
+      M2_EXTRA_DS_DROP: "${M2_EXTRA_DS_DROP:-0}"
+      M2_EXTRA_COUPON_DROP: "${M2_EXTRA_COUPON_DROP:-0}"
+      # The world's own Kupon SM roll from every Metin stone and boss, in
+      # thousandths (the game reads them from CONFIG too); the migrator
+      # writes m2_dragon_coin_stone_permille and m2_dragon_coin_boss_permille.
+      M2_DRAGON_COIN_STONE_PERMILLE: "${M2_DRAGON_COIN_STONE_PERMILLE:-3}"
+      M2_DRAGON_COIN_BOSS_PERMILLE: "${M2_DRAGON_COIN_BOSS_PERMILLE:-50}"
+      M2_EXTRA_WHEEL_TICKET_DROP: "${M2_EXTRA_WHEEL_TICKET_DROP:-1}"
+      M2_EXTRA_WHEEL_TICKET_BOT_DROP: "${M2_EXTRA_WHEEL_TICKET_BOT_DROP:-5}"
+      M2_CASUAL_SHOP: "${M2_CASUAL_SHOP:-0}"
+      M2_ITEMSHOP_PRICE_PCT: "${M2_ITEMSHOP_PRICE_PCT:-100}"
+
+    entrypoint: ["/bin/sh", "/opt/playerbot/apply.sh"]
+
+    volumes:
+      - ./mariadb/playerbot:/opt/playerbot:ro,z
+      # Read-only filesystem metadata for the native log index preflight.
+      - db-data:/opt/playerbot-db-space:ro
+      # The spool, for two files: whether a world about to be made keeps its
+      # bots at the door until the operator lets them in - the migrator is the
+      # only step that runs before the cores and knows the world is fresh -
+      # and the web panel's channel wish (channels.wanted), read only for
+      # whether the fresh cohort of channels 3 and 4 is seeded.
+      - rates-spool:/opt/m2spool
+
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    networks: [backend]
+
+  game:
+    build:
+      context: ./game
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: "${M2_BASE_IMAGE:-ubuntu:24.04}"
+        MAKE_JOBS: "${M2_MAKE_JOBS:-}"
+        STRIP_BINARIES: "${M2_STRIP_BINARIES:-1}"
+        # The apt mirror the image build installs from. Gdansk by default: on
+        # 11 September 2026 archive.ubuntu.com served Polish players at a few
+        # kilobytes a second and every first build "hung" at deps 7/7 for
+        # twenty minutes; the mirror cut it to two. An empty M2_APT_MIRROR in
+        # .env takes this default too, so an install made before it needs no
+        # edit. Set M2_APT_MIRROR to another mirror for another country.
+        APT_MIRROR: "${M2_APT_MIRROR:-http://ubuntu.task.gda.pl/ubuntu/}"
+    image: metin2/game:mt2009
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-game"
+    restart: unless-stopped
+    stop_grace_period: 90s
+    init: true
+    # What the container prints, kept to four files of 50 MB: Docker keeps it
+    # all by default, and a crashed table's error on every statement, which
+    # the game's syserr follows into this log too, filled a VPS's
+    # /var/lib/docker with it (ziolek, 15 October).
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "4"
+
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      playerbot-migrate:
+        condition: service_completed_successfully
+
+    environment:
+      M2_DB_HOST: mariadb
+      M2_DB_PORT: "3306"
+      M2_DB_USER: "${M2_DB_USER:-metin2}"
+      M2_DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+      M2_PUBLIC_ADDRESS: "${M2_PUBLIC_ADDRESS:-}"
+      M2_BIND_IP: "${M2_BIND_IP:-0.0.0.0}"
+      M2_CHANNELS: "${M2_CHANNELS:-1}"
+      M2_MAX_LEVEL: "${M2_MAX_LEVEL:-120}"
+      M2_PLAYER_DELETE_LEVEL_LIMIT: "${M2_PLAYER_DELETE_LEVEL_LIMIT:-121}"
+      M2_TEST_SERVER: "${M2_TEST_SERVER:-0}"
+      M2_MALL_URL: "${M2_MALL_URL:-${M2_PUBLIC_ADDRESS:-127.0.0.1}:${M2_ITEMSHOP_PUBLIC_PORT:-7791}}"
+      # Where a GM's "Podglad" (the player window's preview) opens <url>players/<pid>:
+      # the classic panel's character card, which the package pointed at its
+      # author's own panel.mt2009.pl (playerbotify.py, apply_gm_panel_url).
+      M2_GM_PANEL_URL: "${M2_GM_PANEL_URL:-http://127.0.0.1:${M2_PANEL_PUBLIC_PORT:-7788}/}"
+      M2_LOG_KEEP_DAYS: "${M2_LOG_KEEP_DAYS:-3}"
+      # Where the game ports are published (the ports below): "Graj
+      # Towarzyszem" is for a world this PC alone reaches, 127.0.0.1
+      # (playerbot_sidekick_play_rules.h). COOP and a VPS publish 0.0.0.0.
+      M2_SIDEKICK_PLAY_BIND: "${M2_HOST_BIND_ADDRESS:-0.0.0.0}"
+      M2_TABLE_POSTFIX: "${M2_TABLE_POSTFIX:-}"
+      M2_ADMINPAGE_PASSWORD: "${M2_ADMINPAGE_PASSWORD:-}"
+      M2_CORE_DUMPS: "${M2_CORE_DUMPS:-0}"
+      PLAYERBOT_AUTOSPAWN_COUNT: "${PLAYERBOT_AUTOSPAWN_COUNT:-350}"
+      M2_PLAYERBOT_COUNT_REV: "${M2_PLAYERBOT_COUNT_REV:-}"
+      PLAYERBOT_MEDAL_DROPPERS: "${PLAYERBOT_MEDAL_DROPPERS:-0}"
+      PLAYERBOT_MEDAL_DROPPER_LEVEL: "${PLAYERBOT_MEDAL_DROPPER_LEVEL:-25}"
+      # The spawn plan (input_db.cpp): the cohort's window in minutes, and a
+      # second cohort joining one at a time over hours.
+      PLAYERBOT_SPAWN_WINDOW_MINUTES: "${PLAYERBOT_SPAWN_WINDOW_MINUTES:-1}"
+      PLAYERBOT_LATE_JOINERS: "${PLAYERBOT_LATE_JOINERS:-0}"
+      PLAYERBOT_LATE_JOIN_HOURS: "${PLAYERBOT_LATE_JOIN_HOURS:-24}"
+      # The operator's own number per kingdom instead of a share of
+      # PLAYERBOT_AUTOSPAWN_COUNT (the launcher's "Indywidualne wartosci dla
+      # krolestw"); read by the bootstrap in input_db.cpp.
+      PLAYERBOT_AUTOSPAWN_PER_KINGDOM: "${PLAYERBOT_AUTOSPAWN_PER_KINGDOM:-0}"
+      PLAYERBOT_AUTOSPAWN_SHINSOO: "${PLAYERBOT_AUTOSPAWN_SHINSOO:-0}"
+      PLAYERBOT_AUTOSPAWN_CHUNJO: "${PLAYERBOT_AUTOSPAWN_CHUNJO:-0}"
+      PLAYERBOT_AUTOSPAWN_JINNO: "${PLAYERBOT_AUTOSPAWN_JINNO:-0}"
+      # The second channel: the entrypoint decides it once for every core,
+      # from here or from the web panel's wish (whichever is newer), raises
+      # M2_CHANNELS to 2 and puts PLAYERBOT_CH2_SHARE percent of the bots on
+      # it; shops stay on the first. The range tells it whether players can
+      # reach the second channel's ports.
+      M2_PLAYERBOT_CH2: "${M2_PLAYERBOT_CH2:-0}"
+      # The first channel alone, over everything above and the panel's wish.
+      M2_ONLY_CH1: "${M2_ONLY_CH1:-0}"
+      PLAYERBOT_CH2_SHARE: "${PLAYERBOT_CH2_SHARE:-40}"
+      M2_PLAYERBOT_CH2_SET_AT: "${M2_PLAYERBOT_CH2_SET_AT:-0}"
+      # Channels 3 and 4 with a fresh cohort of bots from level one (1: CH3,
+      # 2: CH3 and CH4, 0 off); the entrypoint decides it with the second
+      # channel and raises M2_CHANNELS to cover it. No shops there.
+      M2_PLAYERBOT_FRESH_CHANNELS: "${M2_PLAYERBOT_FRESH_CHANNELS:-0}"
+      PLAYERBOT_FRESH_COUNT: "${PLAYERBOT_FRESH_COUNT:-200}"
+      M2_GAME_CONTAINER_PORT_RANGE: "${M2_GAME_CONTAINER_PORT_RANGE:-13000-13002}"
+      # m2-render-config writes these into CONFIG. Without a line here the
+      # value in .env never reaches the container and the defaults stand, which
+      # is what every 2.x world had until 2.0.52 (the 1.x compose passes them).
+      M2_MOONLIGHT_CHEST_PERMILLE: "${M2_MOONLIGHT_CHEST_PERMILLE:-10}"
+      M2_MOONLIGHT_CHEST_STONE_PERMILLE: "${M2_MOONLIGHT_CHEST_STONE_PERMILLE:-300}"
+      M2_DRAGON_COIN_STONE_PERMILLE: "${M2_DRAGON_COIN_STONE_PERMILLE:-3}"
+      M2_DRAGON_COIN_BOSS_PERMILLE: "${M2_DRAGON_COIN_BOSS_PERMILLE:-50}"
+      # A Blessing Scroll from a Metin stone of level 15-99, in thousandths.
+      M2_BLESSING_SCROLL_STONE_PERMILLE: "${M2_BLESSING_SCROLL_STONE_PERMILLE:-10}"
+      # 0 keeps Shinsoo and Jinno from being started even when the seed once
+      # registered them (the migrate service reads the same switch for the
+      # seed itself).
+      M2_PLAYERBOT_KINGDOMS: "${M2_PLAYERBOT_KINGDOMS:-1}"
+      # split (default): per-kingdom cores; Shinsoo/Jinno cap ~36 because the
+      # shared frontier lives only on game1. unified: all three kingdoms and the
+      # frontier on game1, so every bot reaches 1..104 (m2-render-config reads
+      # this). One core carries every bot then - keep the population modest.
+      M2_PLAYERBOT_WORLD_LAYOUT: "${M2_PLAYERBOT_WORLD_LAYOUT:-unified}"
+      # Only said in the start log here; the migrate service is what acts on it.
+      M2_DIFFICULTY: "${M2_DIFFICULTY:-easy}"
+      # Every other switch of the world the migrate service writes for the
+      # cores: the event flags of the launcher's difficulty window and the two
+      # tables the db core reads at boot (the merchant's shop, the ItemShop's
+      # prices). The db core loads all of it once, at its own start, so a
+      # change has to start this container again after the migrator - and
+      # `compose up` re-runs the exited migrator but leaves a running game whose
+      # own configuration did not change as it is: "restart now" and GRAJ on a
+      # running server wrote the new flag into the database and the world went
+      # on with the old one (Hiob, 1 October: the Alchemy switched off and its
+      # arrow still over the Alchemist). One value of all of them here makes
+      # their change this container's change, so `up` recreates it, after the
+      # migrator, whose completion its start waits for. m2-render-config says
+      # it in the start log; nothing else reads it. A switch the migrate
+      # service gains belongs here too (tests/world_switches_compose_test.py).
+      M2_WORLD_SWITCHES: "waits=${M2_BIOLOGIST_WAIT_HOURS:-0}/${M2_HORSE_WAIT_HOURS:-0}/${M2_BOOK_WAIT_HOURS:-0}/${M2_BOT_BOOK_WAIT_HOURS:-0}
+        exchange=${M2_EXCHANGE_DUST_CHANCE:-0}/${M2_EXCHANGE_PARCHMENT_CHANCE:-0}/${M2_EXCHANGE_MATERIAL_CHANCE:-0}
+        chest=${M2_STARTER_CHEST:-1}/${M2_PLAYERBOT_DISABLE_STUDENT_CHEST:-0}/${M2_STARTER_GLOVE:-1} kit=${M2_STARTER_KIT:-default} horse=${M2_SKIP_HORSE_QUESTS:-0}/${M2_HORSE_MEDAL_QUICK:-0}/${M2_HORSE_MEDAL_QUICK_HOURS:-4}
+        autohunt=${M2_AUTOHUNT:-1}/${M2_AUTOHUNT_ITEM:-0}/${M2_AUTOHUNT_FISHING:-1} companion=${M2_SIDEKICK:-1}/${M2_SIDEKICK_PLAY:-1}/${M2_SIDEKICK_OFFLINE:-1}/${M2_SIDEKICK_GATHER:-1}/${M2_SIDEKICK_TRADE:-1}/${M2_SIDEKICK_CRAFT:-1} flea=${M2_FLEA_MARKET:-1}
+        unique70=${M2_UNIQUE70_BONUS:-1} yang=${M2_YANG_TO_PURSE:-1} archers=${M2_RANGED_MOBS_CLOSE:-0} casters=${M2_CASTERS_CLOSE:-0} rangedbosses=${M2_RANGED_BOSSES_CLOSE:-0} skill17=${M2_SKILL_STUCK_17:-0} beran=${M2_BERAN:-1} shoppages=${M2_PERSON_SHOP_PAGES:-0} alchemy=${M2_DRAGON_SOUL:-1} eyes=${M2_DS_EYES_PER_DAY:-10} mobhp=${M2_MONSTER_HP:-default}
+        dropbonus=${M2_DROP_BONUS_PCT:-100} droplevel=${M2_DROP_LEVEL_FLOOR_PCT:-60} movespeed=${M2_MOVE_SPEED_PCT:-100}
+        drops=${M2_EXTRA_DS_DROP:-0}/${M2_EXTRA_COUPON_DROP:-0}/${M2_EXTRA_WHEEL_TICKET_DROP:-1}/${M2_EXTRA_WHEEL_TICKET_BOT_DROP:-5} shop=${M2_CASUAL_SHOP:-0} itemshop=${M2_ITEMSHOP_PRICE_PCT:-100}
+        names=${M2_PLAYERBOT_HUMAN_NAMES:-1}/${M2_PLAYERBOT_RETIRE_PEOPLE_NAMES:-0}
+        seed=${M2_PLAYERBOT_SEED_ALL:-0}/${M2_PLAYERBOT_SEED_SPARE_PCT:-10}/${M2_PLAYERBOT_SIDEKICK_POOL_FREE:-5}"
+      TZ: "${M2_TZ:-UTC}"
+
+    ports:
+      - "${M2_HOST_BIND_ADDRESS:-0.0.0.0}:${M2_AUTH_PORT:-11000}:11000/tcp"
+      # The container side is a variable too: the launcher widens both to
+      # 13000-13012 when it switches the second channel on (M2_PLAYERBOT_CH2),
+      # to 13000-13022 or 13000-13032 for the fresh channels 3 and 4, and a
+      # world without them publishes the first channel's three as before.
+      - "${M2_HOST_BIND_ADDRESS:-0.0.0.0}:${M2_GAME_PORT_RANGE:-13000-13002}:${M2_GAME_CONTAINER_PORT_RANGE:-13000-13002}/tcp"
+      # never published: 12000, 14000-14002 (p2p), 15000 (the db core).
+
+    volumes:
+      - game-var:/opt/metin2/var
+      - rates-spool:/opt/m2spool
+
+    ulimits:
+      nofile:
+        soft: 16384
+        hard: 16384
+
+    networks: [backend]
+
+  # ==== services shared with linux-port (rendered by port/composify.py) ====
+  panel:
+    build:
+      context: ./panel
+      dockerfile: Dockerfile
+    image: metin2/panel:latest
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-panel"
+    restart: unless-stopped
+
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      playerbot-migrate:
+        condition: service_completed_successfully
+
+    environment:
+      M2_DB_HOST: mariadb
+      M2_DB_PORT: "3306"
+      M2_DB_USER: "${M2_DB_USER:-metin2}"
+      M2_DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+
+      # Blank on first run means "generate one and print it once".
+      M2_PANEL_PASSWORD: "${M2_PANEL_PASSWORD:-}"
+      M2_PANEL_PORT: "7788"
+      M2PANEL_ENGINE: mt2009
+      # The address the panel is published on, and the explicit answer to
+      # "may anybody else reach it": empty lets the panel decide from the
+      # address (loopback = local, no passphrase), 0 or 1 overrides that -
+      # on the loopback address only. Published past it the panel asks for
+      # its passphrase whatever is said here (Tieru, 12 November).
+      M2PANEL_BIND_ADDRESS: "${M2_PANEL_BIND_ADDRESS:-${M2_HOST_BIND_ADDRESS:-0.0.0.0}}"
+      M2PANEL_LOCAL_ONLY: "${M2_PANEL_LOCAL_ONLY:-}"
+      # A request carrying a reverse proxy's headers is never this machine,
+      # so it is asked for the passphrase; 1 lets such a proxy through - only
+      # for one with a login of its own (15 November).
+      M2PANEL_TRUST_LOCAL_PROXY: "${M2_PANEL_TRUST_LOCAL_PROXY:-}"
+      M2PANEL_THEME: "${M2_PANEL_THEME:-iwakura}"
+      M2_PANEL_BIND: "0.0.0.0"
+
+      # So the panel can answer "is the game up" by probing the game container
+      # rather than by reading its own socket table, which in a container shows
+      # nothing about the game at all.
+      M2_GAME_HOST: game
+      M2_PANEL_STATUS_PORTS: "${M2_PANEL_STATUS_PORTS:-11000,13000}"
+
+      M2_BRAND: "${M2_BRAND:-}"
+      M2_CLIENT_NAME: "${M2_CLIENT_NAME:-}"
+      M2_CLIENT_URL: "${M2_CLIENT_URL:-}"
+      # 180, not 45: r40250 gives a character four inventory pages. At 45 the
+      # panel only looks at the first page and refuses to give an item to
+      # anyone whose first page is full.
+      M2_INVENTORY_SLOTS: "${M2_INVENTORY_SLOTS:-180}"
+      # player.item.count is TINYINT UNSIGNED. Without this the panel allows
+      # 65535 and MySQL truncates in silence -- 1000 potions become 255.
+      M2_MAX_ITEM_COUNT: "${M2_MAX_ITEM_COUNT:-255}"
+      # The same MAX_LEVEL the game core is given, so the panel offers what the
+      # server will actually accept. It matters because the server does not say
+      # no: a level above gPlayerMaxLevel makes PointChange return without a
+      # word, and everything upstream reports success. Passed as M2PANEL_* on
+      # purpose -- the panel reads the environment before its config file, so
+      # this reaches an install whose m2panel.conf was written long ago.
+      M2PANEL_MAX_LEVEL: "${M2_MAX_LEVEL:-120}"
+      # 1 when this server is reachable only from the machine it runs on -- the
+      # Windows installer sets it, and so does install.sh --local. The panel
+      # then tells the operator that nobody else can join, instead of telling
+      # them to hand the address out. It cannot be inferred from the bind
+      # address: a public server behind nginx also binds the panel to 127.0.0.1.
+      M2_LOCAL_ONLY: "${M2_LOCAL_ONLY:-0}"
+      # Where players write when something needs adjusting. Empty means the
+      # front page leaves the line out entirely -- better than pointing your
+      # players at whatever address happened to be in the source.
+      M2_CONTACT_EMAIL: "${M2_CONTACT_EMAIL:-}"
+
+      # ---- the client that runs in a browser ------------------------------
+      # Off. With it off the panel offers nothing, serves nothing under /play
+      # and never contacts the bridge, which is what a server without a browser
+      # client wants. Even set to 1 the button appears only once a browser
+      # client has actually been placed on the panel's data volume, because
+      # until then there would be nothing behind it.
+      M2PANEL_BROWSER_PLAY: "${M2_BROWSER_PLAY:-0}"
+      # Where the built browser client is, on the panel's own volume.
+      M2PANEL_BROWSER_DIR: "/usr/local/m2panel/browser"
+      # The bridge's own port on the host, for the case where there is no proxy
+      # in front: the panel then tells the page to dial this machine there.
+      # Behind nginx the page is told the panel's own address and port instead,
+      # because nginx routes /to/ and /ping through -- the client cannot be
+      # given a path, only host:port, so same-origin is the only way it gets a
+      # certificate. See admin_panel.py, bridge_endpoint().
+      M2PANEL_BRIDGE_PORT: "${M2_BRIDGE_PORT:-7789}"
+      # Where the panel itself asks the bridge which ports it will connect to,
+      # over this network. Not what the browser is told -- see above.
+      M2PANEL_BRIDGE_HOST: "wsbridge"
+      # Whether nginx is in front, which the panel cannot find out for itself:
+      # Docker's port forwarder rewrites the source address, so a proxied
+      # request does not arrive from the loopback address it was sent to. The
+      # installer sets this when it configures nginx -- and in that arrangement
+      # it publishes the panel's port on 127.0.0.1 alone, so the X-Forwarded-*
+      # headers this makes the panel believe cannot reach it from anywhere
+      # else. Without a domain there is no nginx and this stays 0.
+      M2PANEL_TRUST_PROXY: "${M2_TRUST_PROXY:-0}"
+      # The one address that proxy's connections come from. Empty lets the
+      # entrypoint work it out (the bridge's gateway, for nginx on the host);
+      # an operator with a proxy elsewhere names it here.
+      M2_PANEL_TRUSTED_PROXY: "${M2_PANEL_TRUSTED_PROXY:-}"
+      # How much game data the page keeps in memory, in MB. The thing that
+      # decides whether the game stutters -- see admin_panel.py, where the
+      # number is explained. 0 leaves the page's own default (96) alone.
+      M2PANEL_BROWSER_CACHE_MB: "${M2_BROWSER_CACHE_MB:-768}"
+
+      # Server rates. The panel runs M2PANEL_RATES_SCRIPT when somebody saves
+      # the rates page and reads M2PANEL_RATES_STATUS back to report how it
+      # went -- the same two settings it uses on FreeBSD, pointed at the
+      # container versions. The script here only writes a request into the
+      # spool the game container is watching; see panel/bin/apply_rates.sh.
+      #
+      # The script deliberately does NOT live on the panel-data volume: an
+      # existing stack keeps its volume across an upgrade, so a file shipped
+      # there in a new image would never appear.
+      M2PANEL_RATES_SCRIPT: "/usr/local/bin/apply_rates.sh"
+      M2PANEL_RATES_STATUS: "/opt/m2spool/rates.status"
+      M2PANEL_RATES_SPOOL: "/opt/m2spool"
+      # The developer's "trace this bot live" switch on a bot's page (playerbot_trace.h);
+      # off unless a team world asks for it.
+      M2PANEL_BOT_TRACE: "${M2_PANEL_BOT_TRACE:-0}"
+
+      # Game master ranks travel over the same spool: the panel writes the row
+      # into common.gmlist itself and then drops a note here, and m2-gm in the
+      # game container tells the running server to re-read the list. The panel
+      # is kept away from that socket on purpose -- it also accepts SHUTDOWN.
+      M2PANEL_GM_SPOOL: "/opt/m2spool"
+
+      # And the language the game speaks. The panel asks; m2-lang in the game
+      # container swaps the four files and restarts the cores, because they read
+      # them only while they boot. lang.status is how the panel knows which
+      # language is live -- including on the download page, where it is the one
+      # thing a player cannot find out before downloading a gigabyte.
+      M2PANEL_LANG_SPOOL: "/opt/m2spool"
+
+      # Once a day the panel asks the project's repository what the newest
+      # published version is, and says so in the admin area when it is behind.
+      # This is the ONLY part of this stack that contacts the internet by
+      # itself. Set M2_UPDATE_CHECK=0 and it contacts nothing at all; nothing
+      # else about the panel changes. The panel's own patch-log page explains
+      # this in the operator's language, including what GitHub gets to see.
+      M2PANEL_UPDATE_CHECK: "${M2_UPDATE_CHECK:-1}"
+
+      # Whether the panel may offer a button that installs an update. Off, and
+      # meant to stay off on anything with a public address: see UPDATING.md.
+      # Even set to 1 it does nothing on its own -- the work is done by the
+      # `updater' service below, which is in a profile and is not started by
+      # `docker compose up -d'.
+      M2PANEL_UPDATE_APPLY: "${M2_UPDATE_APPLY:-0}"
+      M2PANEL_UPDATE_SPOOL: "/opt/m2update"
+      # The one command that updates THIS install, shown on the update page.
+      # The installers know it -- they know the URL they were fetched from and
+      # the options they were given -- so they write it here and the panel just
+      # repeats it. Empty falls back to the by-hand sequence, which is right for
+      # a stack somebody assembled themselves. On Windows this is the entire
+      # update mechanism: the installer is idempotent, so running it again is
+      # the update, and nothing has to sit in the background waiting to do it.
+      M2PANEL_UPDATE_COMMAND: "${M2_UPDATE_COMMAND:-}"
+
+      TZ: "${M2_TZ:-UTC}"
+
+    ports:
+      # Keep the host address separate from the numeric port.  Older installers
+      # encoded "127.0.0.1:7788" in M2_PANEL_PUBLIC_PORT; once the common host
+      # bind variable was introduced that produced an invalid two-address
+      # mapping such as "0.0.0.0:127.0.0.1:7788:7788".
+      # Falling back to M2_HOST_BIND_ADDRESS keeps older local .env files
+      # loopback-only until their next installer/update run adds the new key.
+      - "${M2_PANEL_BIND_ADDRESS:-${M2_HOST_BIND_ADDRESS:-0.0.0.0}}:${M2_PANEL_PUBLIC_PORT:-7788}:7788/tcp"
+
+    volumes:
+      # m2panel.conf: the admin password hash, per-install salt and Flask
+      # session secret. Generated on first run and then never regenerated --
+      # losing it logs everyone out and forgets the password.
+      - panel-conf:/usr/local/etc
+      # client.zip (the game client offered to players) and downloads.db (the
+      # per-IP download quota). client.zip is ~1.2 GB and is uploaded by the
+      # operator, not shipped in the image.
+      - panel-data:/usr/local/m2panel
+      - model-import:/opt/m2import
+      - type: bind
+        source: "${M2_CLIENT_PACK_DIR:-../../../Klient/pack}"
+        target: /opt/m2preview/pack
+        read_only: true
+      # Read-only access to server logs for live bot inspection
+      - game-var:/opt/metin2/var:ro
+      # The other end of the rate spool. Same volume, same path as in the game
+      # container, so a request written here is the file read over there.
+      - rates-spool:/opt/m2spool
+
+      # The same arrangement again for updates: the panel leaves a request in
+      # here, the updater (below, and only when the operator starts it) reads
+      # it and writes back how it is going. A directory, not the Docker socket
+      # -- the panel is the internet-facing process in this stack and the
+      # socket is root on the host.
+      - update-spool:/opt/m2update
+
+    networks: [backend]
+
+  # ---------------------------------------------------------------------------
+  # The game client players download.
+  #
+  # A one-shot tool, not a service. It has a profile, so `docker compose up'
+  # never starts it; it is run on purpose:
+  #
+  #     docker compose run --rm client-builder
+  #
+  # It fetches the server-file archive (a MEGA share link, over a gigabyte),
+  # writes M2_PUBLIC_ADDRESS into the client inside it, and puts the result on
+  # the panel's data volume, which is what makes the panel's "Download the game"
+  # button work.
+  #
+  # It is safe to run again. The download and the built client stay in their own
+  # cache volume, so changing the address afterwards rewrites one file inside an
+  # existing zip and copies it across -- seconds, and nothing is downloaded.
+  # ---------------------------------------------------------------------------
+  item-import:
+    profiles: [item-import]
+    build:
+      context: ./item-import
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=192m,mode=1777
+    volumes:
+      - model-import:/opt/m2import
+      - model-import-runtime:/opt/winehome
+      - type: bind
+        source: "${M2_GRANNY_DLL:-../../../Klient/granny2.dll}"
+        target: /runtime/granny2.dll
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${M2_CLIENT_PACK_DIR:-../../../Klient/pack}/locale.index"
+        target: /runtime/locale.index
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${M2_CLIENT_PACK_DIR:-../../../Klient/pack}/locale.data"
+        target: /runtime/locale.data
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # ---------------------------------------------------------------------------
+  # The game client players download.
+  #
+  # A one-shot tool, not a service. It has a profile, so `docker compose up'
+  # never starts it; it is run on purpose:
+  #
+  #     docker compose run --rm client-builder
+  #
+  # It fetches the server-file archive (a MEGA share link, over a gigabyte),
+  # writes M2_PUBLIC_ADDRESS into the client inside it, and puts the result on
+  # the panel's data volume, which is what makes the panel's "Download the game"
+  # button work.
+  #
+  # It is safe to run again. The download and the built client stay in their own
+  # cache volume, so changing the address afterwards rewrites one file inside an
+  # existing zip and copies it across -- seconds, and nothing is downloaded.
+  # ---------------------------------------------------------------------------
+  seban-panel:
+    build:
+      context: ./seban-panel
+      dockerfile: Dockerfile
+    image: metin2/seban-panel:latest
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-seban-panel"
+    restart: unless-stopped
+    depends_on:
+      - mariadb
+    environment: &seban-env
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      DB_USER: "${M2_DB_USER:-metin2}"
+      DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+      PLAYERBOTS_GAME_HOST: game
+      PLAYERBOTS_ENGINE: mt2009
+      PLAYERBOTS_LOGIN_PORT: "11000"
+      PLAYERBOTS_WORLD_PORT: "13000"
+      PLAYERBOTS_STATUS_GLOB: "/opt/metin2/var/channel*/*/playerbot_status.tsv"
+      # Opened by the visitor's browser, so the address the classic panel is
+      # reachable at from outside - not a container name.
+      TIERU_PANEL_URL: "${M2_SEBAN_TIERU_PANEL_URL:-http://127.0.0.1:${M2_PANEL_PUBLIC_PORT:-7788}}"
+      # Its own secret when .env has one; otherwise the admin-page secret
+      # every .env already carries, so no install runs on the upstream default.
+      SEBAN_SESSION_SECRET: "${M2_SEBAN_SESSION_SECRET:-${M2_ADMINPAGE_PASSWORD:-change-this-before-public-use}}"
+      # The address this panel is published on (the ports line below), and
+      # the password it asks for there while its own protection is off: this
+      # panel starts without one, which is right on 127.0.0.1 and nowhere
+      # else, so past the loopback address it is protected whatever its
+      # settings say (app.py, enforce_published_auth). Its own password when
+      # .env has one, otherwise the classic panel's; with neither nobody
+      # logs in until one is set.
+      SEBAN_PUBLISHED_ADDRESS: "${M2_PANEL_BIND_ADDRESS:-${M2_HOST_BIND_ADDRESS:-0.0.0.0}}"
+      SEBAN_PANEL_PASSWORD: "${M2_SEBAN_PANEL_PASSWORD:-${M2_PANEL_PASSWORD:-}}"
+      # The same for a request through a reverse proxy on this host (app.py,
+      # enforce_published_auth); the classic panel's switch lets it through.
+      SEBAN_TRUST_LOCAL_PROXY: "${M2_PANEL_TRUST_LOCAL_PROXY:-}"
+      SEBAN_COLLECTOR_INTERVAL: "${M2_SEBAN_COLLECTOR_INTERVAL:-300}"
+      # Which Playerbots release this world is running. Read from the same
+      # VERSION file the launcher writes, so the panel's dashboard reports the
+      # server it is actually looking at rather than "nieustawiona".
+      # The default is bumped with every release, so a world nobody has
+      # configured still reports the version it is actually running.
+      PLAYERBOTS_VERSION: "${M2_PLAYERBOTS_VERSION:-2.2.165}"
+      TZ: "${M2_TZ:-UTC}"
+    ports:
+      # 7790 outside: 7789 is the browser bridge's port in this stack.
+      - "${M2_PANEL_BIND_ADDRESS:-${M2_HOST_BIND_ADDRESS:-0.0.0.0}}:${M2_SEBAN_PANEL_PORT:-7790}:7789/tcp"
+    volumes:
+      - game-var:/opt/metin2/var:ro
+      - rates-spool:/opt/m2spool
+      # The updater's spool, the same one the classic panel and the updater
+      # service share: 1.38 of this panel carries an update button that
+      # writes a request there and reads the updater's status back. Without
+      # the mount the button can only say "the updater is not running".
+      - update-spool:/opt/m2update
+    networks: [backend]
+
+  # The ItemShop (OskarPWA): a PHP shop for Dragon Coins (account.cash) and
+  # Dragon Marks (account.mileage), opened from the coin on the game's
+  # taskbar in the client's built-in browser. A purchase writes
+  # player.item_award; the db core delivers it at the player's next login.
+  # Its own tables live in the itemshop database, created and seeded by
+  # playerbot-migrate (mariadb/playerbot/itemshop_schema.sql).
+  itemshop:
+    build:
+      context: ./itemshop
+      dockerfile: Dockerfile
+    image: metin2/itemshop:latest
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-itemshop"
+    restart: unless-stopped
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      M2_DB_HOST: mariadb
+      M2_DB_USER: "${M2_DB_USER:-metin2}"
+      M2_DB_PASSWORD: "${M2_DB_PASSWORD:?set M2_DB_PASSWORD in .env}"
+      # The key the game core signs the coin's link with, for a core built
+      # with one of its own. Empty means the stock key every copy of the
+      # engine source carries, which is no secret: the shop logs a player in
+      # by that link only while it is published on the loopback address, and
+      # past it sends the player to its login form (user/mall_link.php).
+      M2_MALL_SAS_KEY: "${M2_MALL_SAS_KEY:-}"
+      # The address the shop is published on (the ports line below).
+      M2_ITEMSHOP_BIND_ADDRESS: "${M2_PANEL_BIND_ADDRESS:-${M2_HOST_BIND_ADDRESS:-0.0.0.0}}"
+      # mt2009 sells in the game (CItemShopManager, the coin on the taskbar):
+      # this shop shows its catalogue and refuses every purchase, because its
+      # Dragon Marks went to account.mileage, which the game never reads (#124).
+      M2_ITEMSHOP_ENGINE: mt2009
+      TZ: "${M2_TZ:-UTC}"
+    ports:
+      - "${M2_PANEL_BIND_ADDRESS:-${M2_HOST_BIND_ADDRESS:-0.0.0.0}}:${M2_ITEMSHOP_PUBLIC_PORT:-7791}:80/tcp"
+    networks: [backend]
+
+  # The panel's two helpers run the image the seban-panel service builds.
+  # An older Compose does not know that and tries to pull it from Docker
+  # Hub first - "pull access denied for metin2/seban-panel" - which ended
+  # a start with no such image yet in code 1 (DUDU on a VPS, archonek
+  # updating on Windows, 18 September; Compose 5.5 here never pulls it).
+  # Never pulled: the build in the same `up` makes it before they start.
+  seban-collector:
+    image: metin2/seban-panel:latest
+    pull_policy: never
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-seban-collector"
+    restart: unless-stopped
+    command: ["python", "collector.py"]
+    depends_on:
+      - seban-panel
+    environment: *seban-env
+    volumes:
+      # The host's load, or on Docker Desktop the VM's - what there is.
+      - /proc:/host/proc:ro
+      - /:/hostfs:ro
+      - game-var:/opt/metin2/var:ro
+    networks: [backend]
+
+  seban-item-grants:
+    image: metin2/seban-panel:latest
+    pull_policy: never
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-seban-item-grants"
+    restart: unless-stopped
+    command: ["python", "item_grants.py"]
+    depends_on:
+      - seban-panel
+    environment: *seban-env
+    networks: [backend]
+
+  updater:
+    build:
+      context: ./updater
+      dockerfile: Dockerfile
+    image: metin2/updater:latest
+    container_name: "${M2_CONTAINER_PREFIX:-metin2}-updater"
+    profiles: ["update"]
+    restart: unless-stopped
+    init: true
+    # The 2.x line updates from the package zip the manifest names - the same
+    # zip the Windows launcher installs - and not from a git checkout of the
+    # repository: the repository's root VERSION is the 1.x line's, and the 1.x
+    # updater staged that line over a 2.x server ("checkout z main melduje
+    # 1.33.3", rates stuck, no stalls - l0st3k, 12 September).
+    # linux-port/tools/update.sh in watch mode reads the request the panel
+    # writes and answers in the same update.status the panel reads.
+    entrypoint: ["/bin/sh", "${M2_UPDATE_STACK_DIR:-/opt/metin2}/linux-port/tools/update.sh"]
+    command: ["watch"]
+
+    environment:
+      M2_UPDATE_SPOOL: "/opt/m2update"
+      # Where the installed stack is -- the directory holding this file.
+      # On this line the "stack dir" is the server folder itself: the one
+      # with VERSION, CHANGELOG.md and linux-port/ in it.
+      M2_UPDATE_STACK_DIR: "${M2_UPDATE_STACK_DIR:-/opt/metin2}"
+      # Where install.sh put the source cache and the git checkout inside it.
+      M2_UPDATE_CACHE_DIR: "${M2_UPDATE_CACHE_DIR:-/var/cache/m2src}"
+      M2_UPDATE_REPO_DIR: "${M2_UPDATE_REPO_DIR:-/var/cache/m2src/repo}"
+      M2_UPDATE_BRANCH: "${M2_UPDATE_BRANCH:-main}"
+      TZ: "${M2_TZ:-UTC}"
+
+    volumes:
+      # The request/response directory shared with the panel. This is the whole
+      # of the interface between them: the panel can leave a file here and can
+      # read what this writes back. It cannot reach anything else in here.
+      - update-spool:/opt/m2update
+
+      # The host's Docker daemon. This is the dangerous mount in this file, and
+      # it is confined to this service on purpose. Read UPDATING.md.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+      # Same path inside as outside -- see above.
+      - "${M2_UPDATE_STACK_DIR:-/opt/metin2}:${M2_UPDATE_STACK_DIR:-/opt/metin2}"
+      - "${M2_UPDATE_CACHE_DIR:-/var/cache/m2src}:${M2_UPDATE_CACHE_DIR:-/var/cache/m2src}"
+
+    # Not on `backend': it has no business talking to the database or the game,
+    # and the only network it needs is the one out to the project's repository.
+    # Compose gives it the default network, which is created only when this
+    # service is actually started.
+
+# =============================================================================
+
+  # ==== end of the shared services ====
+
+volumes:
+  model-import:
+  model-import-runtime:
+  db-data:
+  update-spool:
+  panel-data:
+  panel-conf:
+  game-var:
+  rates-spool:
+
+networks:
+  backend:
+    driver: bridge
