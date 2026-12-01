@@ -29,6 +29,10 @@ Boty nie są zewnętrznymi programami. To pełnoprawne postacie sterowane przez 
 
 O nowej wersji serwera lub klienta launcher sam zapyta przy starcie. Możesz też sprawdzić ją przyciskiem **SPRAWDZ AKTUALIZACJE**. Paczki pobierają się z [wydań w tym repozytorium](https://github.com/TieruYT/metin2-playerbots/releases). Serwer na Linuksie aktualizujesz poleceniem `sh linux-port/tools/update.sh` w folderze serwera, a serwer na VPS możesz założyć i aktualizować z launchera (**SERWER NA VPS**). Na VPS-ie serwer też składa się z gotowych plików, bez kompilacji.
 
+### Fedora / Linux
+
+Pakiet zawiera teraz launcher terminalowy dla Fedory, COOP przez VPN oraz konfigurację własnego serwera WireGuard dla grup do 10 znajomych. Klient gry pozostaje wersją Windows uruchamianą przez Wine. Zobacz [przewodnik Linux COOP](Serwer/docs/LINUX-COOP.md).
+
 Błąd? Przycisk **ZGŁOŚ BŁĄD** w launcherze wysyła Twój opis razem z logami prosto do nas. Pomysły i propozycje zgłaszaj na Discordzie w kanale propozycji.
 
 Wymagania, instrukcja krok po kroku i odpowiedzi na częste pytania są na stronie [mt2sp.com](https://mt2sp.com) i na kanałach pomocy na Discordzie.

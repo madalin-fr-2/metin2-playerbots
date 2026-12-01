@@ -33,6 +33,10 @@ Numele butoanelor sunt scrise mai jos așa cum apar în launcher (în poloneză)
 
 Despre o versiune nouă a serverului sau a clientului launcherul te întreabă singur la pornire. O poți verifica și cu butonul **SPRAWDZ AKTUALIZACJE** (Caută actualizări). Pachetele se descarcă din [versiunile din acest depozit](https://github.com/TieruYT/metin2-playerbots/releases). Un server pe Linux îl actualizezi cu comanda `sh linux-port/tools/update.sh` în folderul serverului, iar un server pe VPS îl poți crea și actualiza din launcher (**SERWER NA VPS** — server pe VPS). Și pe VPS serverul se asamblează din fișiere gata făcute, fără compilare.
 
+### Fedora / Linux
+
+Pachetul include acum launcher de terminal pentru Fedora, COOP prin VPN și un setup WireGuard self-hosted pentru grupuri de până la 10 prieteni. Clientul jocului rămâne cel pentru Windows și rulează prin Wine. Consultă [ghidul Linux COOP](Serwer/docs/LINUX-COOP.md).
+
 O eroare? Butonul **ZGŁOŚ BŁĄD** (Raportează o eroare) din launcher ne trimite descrierea ta împreună cu jurnalele direct nouă. Ideile și propunerile le trimiți pe Discord, în canalul de propuneri.
 
 Cerințele, instrucțiunile pas cu pas și răspunsurile la întrebările frecvente se găsesc pe [mt2sp.com](https://mt2sp.com) și în canalele de ajutor de pe Discord.
